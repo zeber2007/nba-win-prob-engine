@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import time
 from typing import Any
@@ -196,6 +197,50 @@ def train_all(epochs: int = 8, batch_size: int = 4096, lr: float = 0.001) -> dic
     }
 
 
+def _add_pregame_engineered_features(games_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[int, float]]:
+    """Compute sequential rolling Elo and matchup differential features."""
+    sort_cols = [c for c in ["game_date", "game_group"] if c in games_df.columns]
+    games = games_df.sort_values(sort_cols).reset_index(drop=True)
+
+    elo: dict[int, float] = {}
+    h_elos: list[float] = []
+    a_elos: list[float] = []
+    last_season = None
+
+    for _, r in games.iterrows():
+        s = r.get("season")
+        if last_season is not None and s != last_season:
+            elo = {k: 0.75 * v + 0.25 * 1500.0 for k, v in elo.items()}
+        last_season = s
+
+        hid = int(r.get("home_team_id", 0) or 0)
+        aid = int(r.get("away_team_id", 0) or 0)
+        he = elo.get(hid, 1500.0)
+        ae = elo.get(aid, 1500.0)
+        h_elos.append(he)
+        a_elos.append(ae)
+
+        if hid and aid:
+            exp_h = 1.0 / (1.0 + 10.0 ** ((ae - (he + 70.0)) / 400.0))
+            actual_h = float(r["home_won"])
+            k = 20.0
+            elo[hid] = he + k * (actual_h - exp_h)
+            elo[aid] = ae + k * ((1.0 - actual_h) - (1.0 - exp_h))
+
+    games["home_elo"] = h_elos
+    games["away_elo"] = a_elos
+    games["elo_diff"] = games["home_elo"] - games["away_elo"]
+    games["net_diff"] = games["home_net_rating"] - games["away_net_rating"]
+    games["pie_diff"] = games["home_pie"] - games["away_pie"]
+    games["efg_diff"] = games["home_efg_pct"] - games["away_efg_pct"]
+    games["tov_diff"] = games["home_tov_pct"] - games["away_tov_pct"]
+    games["oreb_diff"] = games["home_oreb_pct"] - games["away_oreb_pct"]
+    games["rest_diff"] = games["home_rest_days"] - games["away_rest_days"]
+    games["l10_diff"] = games["home_l10_wins"] - games["away_l10_wins"]
+    games["win_pct_diff"] = games["home_win_pct"] - games["away_win_pct"]
+    return games, elo
+
+
 def _train_pregame_models(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict[str, Any]:
     """Train pre-game win classifier and home/away final score regressors."""
     has_scores = "home_final_score" in train_df.columns and "away_final_score" in train_df.columns
@@ -210,6 +255,14 @@ def _train_pregame_models(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict
         print("⚠️ Too few games to train pre-game models.")
         return {}
 
+    # Compute rolling Elo chronologically across all games, then split back
+    train_ids = set(train_games["game_group"].tolist())
+    all_games = pd.concat([train_games, test_games], ignore_index=True)
+    all_games, elo_map = _add_pregame_engineered_features(all_games)
+
+    train_games = all_games[all_games["game_group"].isin(train_ids)]
+    test_games = all_games[~all_games["game_group"].isin(train_ids)]
+
     X_tr = train_games[PREGAME_FEATURE_COLS].values.astype(np.float64)
     y_tr_win = train_games["home_won"].values.astype(int)
     y_tr_h = train_games["home_final_score"].values.astype(np.float64)
@@ -220,9 +273,9 @@ def _train_pregame_models(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict
     y_te_h = test_games["home_final_score"].values.astype(np.float64)
     y_te_a = test_games["away_final_score"].values.astype(np.float64)
 
-    win_clf = Pipeline([("scaler", StandardScaler()), ("clf", LogisticRegression(max_iter=1000))])
-    home_score_reg = Pipeline([("scaler", StandardScaler()), ("reg", Ridge(alpha=10.0))])
-    away_score_reg = Pipeline([("scaler", StandardScaler()), ("reg", Ridge(alpha=10.0))])
+    win_clf = Pipeline([("scaler", StandardScaler()), ("clf", LogisticRegression(C=0.01, max_iter=1000))])
+    home_score_reg = Pipeline([("scaler", StandardScaler()), ("reg", Ridge(alpha=150.0))])
+    away_score_reg = Pipeline([("scaler", StandardScaler()), ("reg", Ridge(alpha=150.0))])
 
     win_clf.fit(X_tr, y_tr_win)
     home_score_reg.fit(X_tr, y_tr_h)
@@ -241,6 +294,7 @@ def _train_pregame_models(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict
         "win_clf": win_clf,
         "home_score_reg": home_score_reg,
         "away_score_reg": away_score_reg,
+        "elo_map": elo_map,
     }
     joblib.dump(bundle, PREGAME_MODEL_PATH)
 
@@ -260,5 +314,23 @@ def _train_pregame_models(train_df: pd.DataFrame, test_df: pd.DataFrame) -> dict
     }
 
 
+def train_pregame_only() -> dict[str, Any]:
+    """Fast retrain for pre-game model + re-export fast_bundle.npz without touching WinProbNet."""
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    df = load_training_dataframe()
+    df["game_group"] = assign_game_groups(df)
+    gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+    train_idx, test_idx = next(gss.split(df, df["home_won"], groups=df["game_group"]))
+    metrics = _train_pregame_models(df.iloc[train_idx].copy(), df.iloc[test_idx].copy())
+    export_fast_bundle(WIN_MODEL_PATH, SCALER_PATH, PREGAME_MODEL_PATH)
+    return metrics
+
+
 if __name__ == "__main__":
-    train_all()
+    parser = argparse.ArgumentParser(description="Train live and pre-game NBA win probability models.")
+    parser.add_argument("--pregame-only", action="store_true", help="Only retrain pre-game model and re-export fast bundle.")
+    args = parser.parse_args()
+    if args.pregame_only:
+        train_pregame_only()
+    else:
+        train_all()

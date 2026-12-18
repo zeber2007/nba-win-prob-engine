@@ -30,11 +30,36 @@ PREGAME_FEATURE_COLS = [
     "away_pace",
     "home_pie",
     "away_pie",
+    "home_efg_pct",
+    "away_efg_pct",
+    "home_ts_pct",
+    "away_ts_pct",
+    "home_tov_pct",
+    "away_tov_pct",
+    "home_oreb_pct",
+    "away_oreb_pct",
+    "home_win_pct",
+    "away_win_pct",
     "home_streak",
     "away_streak",
+    "home_l10_wins",
+    "away_l10_wins",
+    "home_rest_days",
+    "away_rest_days",
     "home_b2b",
     "away_b2b",
     "is_playoffs",
+    "home_elo",
+    "away_elo",
+    "elo_diff",
+    "net_diff",
+    "pie_diff",
+    "efg_diff",
+    "tov_diff",
+    "oreb_diff",
+    "rest_diff",
+    "l10_diff",
+    "win_pct_diff",
 ]
 
 
@@ -111,6 +136,11 @@ def export_fast_bundle(
             payload[f"{prefix}_coef"] = np.ravel(est.coef_).astype(np.float64)
             payload[f"{prefix}_intercept"] = np.array([float(np.ravel(est.intercept_)[0])], dtype=np.float64)
 
+        elo_map = pg.get("elo_map", {})
+        if elo_map:
+            payload["elo_team_ids"] = np.array(list(elo_map.keys()), dtype=np.int64)
+            payload["elo_team_vals"] = np.array(list(elo_map.values()), dtype=np.float64)
+
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     np.savez(out_path, **payload)
     print(f"⚡ Exported pure-NumPy fast inference bundle -> {out_path}")
@@ -126,6 +156,7 @@ class FastModelBundle:
         self.pg_loaded = False
         self.live_cols: list[str] = list(LIVE_FEATURE_COLS)
         self.pg_cols: list[str] = list(PREGAME_FEATURE_COLS)
+        self.elo_map: dict[int, float] = {}
         self.load()
 
     def load(self) -> None:
@@ -140,6 +171,10 @@ class FastModelBundle:
             if "pg_clf_coef" in self.data:
                 self.pg_cols = [str(x) for x in self.data["pg_feature_cols"].tolist()]
                 self.pg_loaded = True
+            if "elo_team_ids" in self.data and "elo_team_vals" in self.data:
+                self.elo_map = dict(
+                    zip(self.data["elo_team_ids"].tolist(), self.data["elo_team_vals"].tolist())
+                )
         except Exception as exc:
             print(f"⚠️ Failed to load fast bundle: {exc}")
 
@@ -175,6 +210,44 @@ class FastModelBundle:
         adjusted = dict(features)
         adjusted["home_net_rating"] = float(adjusted.get("home_net_rating", 0.0)) - home_penalty
         adjusted["away_net_rating"] = float(adjusted.get("away_net_rating", 0.0)) - away_penalty
+
+        if "home_elo" not in adjusted:
+            hid = int(adjusted.get("home_team_id", 0) or 0)
+            adjusted["home_elo"] = self.elo_map.get(hid, 1500.0)
+        if "away_elo" not in adjusted:
+            aid = int(adjusted.get("away_team_id", 0) or 0)
+            adjusted["away_elo"] = self.elo_map.get(aid, 1500.0)
+
+        adjusted.setdefault("elo_diff", float(adjusted["home_elo"]) - float(adjusted["away_elo"]))
+        adjusted["net_diff"] = adjusted["home_net_rating"] - adjusted["away_net_rating"]
+        adjusted.setdefault("pie_diff", float(adjusted.get("home_pie", 0.0)) - float(adjusted.get("away_pie", 0.0)))
+        adjusted.setdefault("efg_diff", float(adjusted.get("home_efg_pct", 0.54)) - float(adjusted.get("away_efg_pct", 0.54)))
+        adjusted.setdefault("tov_diff", float(adjusted.get("home_tov_pct", 0.13)) - float(adjusted.get("away_tov_pct", 0.13)))
+        adjusted.setdefault("oreb_diff", float(adjusted.get("home_oreb_pct", 0.25)) - float(adjusted.get("away_oreb_pct", 0.25)))
+        adjusted.setdefault("rest_diff", float(adjusted.get("home_rest_days", 3)) - float(adjusted.get("away_rest_days", 3)))
+        adjusted.setdefault("l10_diff", float(adjusted.get("home_l10_wins", 5)) - float(adjusted.get("away_l10_wins", 5)))
+        adjusted.setdefault("win_pct_diff", float(adjusted.get("home_win_pct", 0.5)) - float(adjusted.get("away_win_pct", 0.5)))
+
+        adjusted.setdefault("home_off_rating", 112.0)
+        adjusted.setdefault("home_def_rating", 112.0)
+        adjusted.setdefault("away_off_rating", 112.0)
+        adjusted.setdefault("away_def_rating", 112.0)
+        adjusted.setdefault("home_pace", 99.0)
+        adjusted.setdefault("away_pace", 99.0)
+        adjusted.setdefault("home_efg_pct", 0.54)
+        adjusted.setdefault("away_efg_pct", 0.54)
+        adjusted.setdefault("home_ts_pct", 0.57)
+        adjusted.setdefault("away_ts_pct", 0.57)
+        adjusted.setdefault("home_tov_pct", 0.13)
+        adjusted.setdefault("away_tov_pct", 0.13)
+        adjusted.setdefault("home_oreb_pct", 0.25)
+        adjusted.setdefault("away_oreb_pct", 0.25)
+        adjusted.setdefault("home_win_pct", 0.50)
+        adjusted.setdefault("away_win_pct", 0.50)
+        adjusted.setdefault("home_l10_wins", 5)
+        adjusted.setdefault("away_l10_wins", 5)
+        adjusted.setdefault("home_rest_days", 3)
+        adjusted.setdefault("away_rest_days", 3)
 
         if self.pg_loaded:
             d = self.data
