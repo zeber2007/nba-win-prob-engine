@@ -1,0 +1,4 @@
+-r requirements.txt
+torch==2.12.0
+scikit-learn==1.8.0
+joblib==1.5.3
