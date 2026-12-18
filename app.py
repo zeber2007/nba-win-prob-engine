@@ -22,7 +22,12 @@ from nba_api.stats.endpoints import (
     scoreboardv3,
 )
 
-from src.availability import ESPN_TO_NBA_TRICODE, fetch_espn_injuries, get_team_availability_report
+from src.availability import (
+    ESPN_TO_NBA_TRICODE,
+    fetch_espn_injuries,
+    fetch_espn_matchup_leaders,
+    get_team_availability_report,
+)
 from src.model import FastModelBundle
 from src.nba_utils import (
     calc_minute_weighted_pie,
@@ -247,18 +252,27 @@ def _build_game_context(
         except Exception:
             return pd.DataFrame()
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    def _get_leaders() -> dict[tuple[str, str], dict[str, Any]]:
+        return _cached_call(
+            f"espn_leaders:{game_date}",
+            lambda: fetch_espn_matchup_leaders(game_date),
+            ttl=300.0,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_ts = pool.submit(_get_team_stats)
         f_ps = pool.submit(_get_player_stats)
         f_gm = pool.submit(_get_games_df)
         f_inj = pool.submit(_get_injuries)
         f_box = pool.submit(_get_box_score)
+        f_ldr = pool.submit(_get_leaders)
 
         team_stats_df = f_ts.result()
         player_stats_df = f_ps.result()
         games_df = f_gm.result()
         injuries = f_inj.result()
         box_df = f_box.result()
+        leaders_map = f_ldr.result()
 
     hm = _extract_team_metrics(team_stats_df, home_id)
     am = _extract_team_metrics(team_stats_df, away_id)
@@ -316,6 +330,19 @@ def _build_game_context(
         away_penalty=a_avail["impact_penalty"],
     )
 
+    match_leaders = leaders_map.get((away_name.upper(), home_name.upper()), {})
+    away_ldr = dict(match_leaders.get("away") or {})
+    home_ldr = dict(match_leaders.get("home") or {})
+    if away_ldr.get("stat_value"):
+        away_ldr["proj_pts"] = round(away_ldr["stat_value"] * (forecast["proj_away_score"] / 113.0), 1)
+    if home_ldr.get("stat_value"):
+        home_ldr["proj_pts"] = round(home_ldr["stat_value"] * (forecast["proj_home_score"] / 113.0), 1)
+    top_overall = max(
+        [x for x in (away_ldr, home_ldr) if x],
+        key=lambda x: x.get("proj_pts", x.get("stat_value", 0.0)),
+        default={},
+    )
+
     meta = {
         "game_id": game_id,
         "game_date": game_date,
@@ -327,6 +354,11 @@ def _build_game_context(
         "away_id": away_id,
         "is_playoffs": is_playoffs,
         "forecast": forecast,
+        "top_scorers": {
+            "away": away_ldr,
+            "home": home_ldr,
+            "match_leader": top_overall,
+        },
         "home_context": {
             "net_rating": hm["net"],
             "off_rating": hm["off"],
@@ -728,9 +760,21 @@ def _fetch_espn_scoreboard(target_date: str) -> list[dict[str, Any]]:
 @app.route("/api/games")
 def api_games() -> Any:
     target_date = request.args.get("date") or get_nba_today_str()
+    leaders_map = _cached_call(
+        f"espn_leaders:{target_date}",
+        lambda: fetch_espn_matchup_leaders(target_date),
+        ttl=300.0,
+    )
+
+    def _attach_leader(games: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for g in games:
+            key = (str(g.get("away_name", "")).upper(), str(g.get("home_name", "")).upper())
+            g["top_scorer"] = leaders_map.get(key, {}).get("top", {})
+        return games
+
     if not _nba_stats_available():
         try:
-            return jsonify({"date": target_date, "games": _fetch_espn_scoreboard(target_date), "source": "espn"})
+            return jsonify({"date": target_date, "games": _attach_leader(_fetch_espn_scoreboard(target_date)), "source": "espn"})
         except Exception as exc:
             return jsonify({"date": target_date, "games": [], "error": str(exc)}), 200
     try:
@@ -754,11 +798,11 @@ def api_games() -> Any:
                 "status_text": g.get("gameStatusText", ""),
                 "game_status": int(g.get("gameStatus", 1) or 1),
             })
-        return jsonify({"date": target_date, "games": games})
+        return jsonify({"date": target_date, "games": _attach_leader(games)})
     except Exception as exc:
         _mark_nba_stats_down()
         try:
-            espn_games = _fetch_espn_scoreboard(target_date)
+            espn_games = _attach_leader(_fetch_espn_scoreboard(target_date))
             return jsonify({"date": target_date, "games": espn_games, "source": "espn"})
         except Exception:
             return jsonify({"date": target_date, "games": [], "error": str(exc)}), 200

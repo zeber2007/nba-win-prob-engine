@@ -64,6 +64,84 @@ def fetch_espn_injuries(timeout: int = 8) -> dict[str, list[dict[str, str]]]:
     return injuries_by_team
 
 
+def fetch_espn_matchup_leaders(game_date: str, timeout: int = 8) -> dict[tuple[str, str], dict[str, Any]]:
+    """Fetch each team's scoring/rebound/assist leaders for all games on a date."""
+    leaders_by_matchup: dict[tuple[str, str], dict[str, Any]] = {}
+    try:
+        date_compact = str(game_date).replace("-", "")[:8]
+        url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates={date_compact}"
+        resp = requests.get(url, timeout=timeout)
+        resp.raise_for_status()
+        sb = resp.json()
+
+        for ev in sb.get("events", []):
+            comps = ev.get("competitions", [])
+            if not comps:
+                continue
+            home_abbr = away_abbr = ""
+            home_leader: dict[str, Any] = {}
+            away_leader: dict[str, Any] = {}
+
+            for c in comps[0].get("competitors", []):
+                abbr = _normalize_tricode(c.get("team", {}).get("abbreviation", ""))
+                pts_leader: dict[str, Any] = {}
+                reb_val = ""
+                ast_val = ""
+
+                for cat in c.get("leaders", []):
+                    cname = str(cat.get("name", "")).lower()
+                    entries = cat.get("leaders", [])
+                    if not entries:
+                        continue
+                    top = entries[0]
+                    ath = top.get("athlete", {})
+                    if cname in {"pointspergame", "points"}:
+                        headshot = ath.get("headshot", "")
+                        if isinstance(headshot, dict):
+                            headshot = headshot.get("href", "")
+                        pts_leader = {
+                            "name": ath.get("displayName") or ath.get("fullName") or "TBD",
+                            "short_name": ath.get("shortName") or ath.get("displayName") or "TBD",
+                            "headshot": headshot,
+                            "jersey": str(ath.get("jersey", "")),
+                            "position": str(ath.get("position", {}).get("abbreviation", "")),
+                            "stat_label": cat.get("shortDisplayName") or "PTS",
+                            "stat_value": round(float(top.get("value", 0.0) or 0.0), 1),
+                            "team": abbr,
+                        }
+                    elif cname in {"reboundspergame", "rebounds"}:
+                        reb_val = str(top.get("displayValue", ""))
+                    elif cname in {"assistspergame", "assists"}:
+                        ast_val = str(top.get("displayValue", ""))
+
+                if pts_leader:
+                    pts_leader["team_reb_leader"] = reb_val
+                    pts_leader["team_ast_leader"] = ast_val
+
+                if c.get("homeAway") == "home":
+                    home_abbr = abbr
+                    home_leader = pts_leader
+                else:
+                    away_abbr = abbr
+                    away_leader = pts_leader
+
+            if home_abbr and away_abbr:
+                best = max(
+                    [x for x in (away_leader, home_leader) if x],
+                    key=lambda x: x.get("stat_value", 0.0),
+                    default={},
+                )
+                leaders_by_matchup[(away_abbr, home_abbr)] = {
+                    "away": away_leader,
+                    "home": home_leader,
+                    "top": best,
+                }
+    except Exception:
+        return {}
+
+    return leaders_by_matchup
+
+
 def _status_weight(status: str) -> float:
     """Return availability multiplier (0.0 = out, 0.5 = questionable/doubtful, 1.0 = active)."""
     s = status.lower()

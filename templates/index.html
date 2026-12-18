@@ -189,6 +189,40 @@
                 </div>
 
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <!-- Away Top Scorer -->
+                    <div id="ts-away-card" class="hidden bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+                        <div class="flex items-center gap-3">
+                            <img id="ts-away-img" src="" alt="" class="w-12 h-12 rounded-full object-cover bg-slate-800 border border-slate-700">
+                            <div>
+                                <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Predicted Top Scorer</p>
+                                <p id="ts-away-name" class="text-sm font-extrabold text-white">--</p>
+                                <p id="ts-away-meta" class="text-[11px] text-slate-400">--</p>
+                            </div>
+                        </div>
+                        <div class="text-right">
+                            <p id="ts-away-proj" class="text-lg font-black text-amber-400 tabular-nums">--</p>
+                            <p id="ts-away-season" class="text-[11px] text-slate-400 tabular-nums">--</p>
+                        </div>
+                    </div>
+
+                    <!-- Home Top Scorer -->
+                    <div id="ts-home-card" class="hidden bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+                        <div class="flex items-center gap-3">
+                            <img id="ts-home-img" src="" alt="" class="w-12 h-12 rounded-full object-cover bg-slate-800 border border-slate-700">
+                            <div>
+                                <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Predicted Top Scorer</p>
+                                <p id="ts-home-name" class="text-sm font-extrabold text-white">--</p>
+                                <p id="ts-home-meta" class="text-[11px] text-slate-400">--</p>
+                            </div>
+                        </div>
+                        <div class="text-right">
+                            <p id="ts-home-proj" class="text-lg font-black text-amber-400 tabular-nums">--</p>
+                            <p id="ts-home-season" class="text-[11px] text-slate-400 tabular-nums">--</p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <!-- Away Context -->
                     <div class="bg-slate-950/60 border border-slate-800 rounded-xl p-4 space-y-2.5">
                         <div class="flex items-center justify-between gap-2">
@@ -460,6 +494,31 @@
             document.getElementById('pg-home-avail').innerText = `${hc.availability_pct ?? 100}% Avail`;
             document.getElementById('pg-home-starters').innerText = (hc.projected_starters || []).join(', ') || 'TBD';
             document.getElementById('pg-home-injuries').innerText = formatInjuries(hc);
+
+            const ts = meta.top_scorers || {};
+            function fillTopScorer(prefix, ldr) {
+                const card = document.getElementById(`ts-${prefix}-card`);
+                if (!ldr || !ldr.name) {
+                    card.classList.add('hidden');
+                    return;
+                }
+                card.classList.remove('hidden');
+                const img = document.getElementById(`ts-${prefix}-img`);
+                img.src = ldr.headshot || '';
+                img.style.display = ldr.headshot ? 'block' : 'none';
+                document.getElementById(`ts-${prefix}-name`).innerText = ldr.name;
+                const posJersey = [ldr.team, ldr.position, ldr.jersey ? `#${ldr.jersey}` : ''].filter(Boolean).join(' · ');
+                document.getElementById(`ts-${prefix}-meta`).innerText = posJersey;
+                document.getElementById(`ts-${prefix}-proj`).innerText = `${ldr.proj_pts ?? ldr.stat_value ?? '--'} PTS`;
+                const extra = [
+                    ldr.stat_value ? `${ldr.stat_value} ${ldr.stat_label || 'PPG'}` : '',
+                    ldr.team_reb_leader ? `Team REB Ldr: ${ldr.team_reb_leader}` : '',
+                    ldr.team_ast_leader ? `AST Ldr: ${ldr.team_ast_leader}` : '',
+                ].filter(Boolean).join(' · ');
+                document.getElementById(`ts-${prefix}-season`).innerText = extra;
+            }
+            fillTopScorer('away', ts.away);
+            fillTopScorer('home', ts.home);
         }
 
         function appendPlay(data, skipChartUpdate = false) {
@@ -556,8 +615,22 @@
                         ? 'bg-slate-800 text-slate-300 border-slate-700'
                         : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
 
+                const ts = g.top_scorer || {};
+                const tsHtml = ts.name ? `
+                    <div class="bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-2 min-w-0">
+                            ${ts.headshot ? `<img src="${ts.headshot}" alt="${ts.short_name}" class="w-7 h-7 rounded-full object-cover bg-slate-800 shrink-0">` : ''}
+                            <div class="truncate">
+                                <span class="text-[10px] text-slate-400 block leading-tight">Top Scorer (${ts.team || ''})</span>
+                                <span class="text-xs font-bold text-white truncate block">${ts.short_name || ts.name}</span>
+                            </div>
+                        </div>
+                        <span class="text-xs font-extrabold text-amber-400 shrink-0 tabular-nums">${ts.stat_value} ${ts.stat_label || 'PPG'}</span>
+                    </div>
+                ` : '';
+
                 const card = document.createElement('div');
-                card.className = 'glass rounded-2xl p-4 flex flex-col justify-between gap-4 hover:border-emerald-500/40 transition shadow-lg';
+                card.className = 'glass rounded-2xl p-4 flex flex-col justify-between gap-3.5 hover:border-emerald-500/40 transition shadow-lg';
                 card.innerHTML = `
                     <div class="flex items-center justify-between">
                         <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badgeClass}">
@@ -575,6 +648,7 @@
                             <img src="${logoUrl(g.home_id)}" alt="${g.home_name}" class="w-10 h-10 object-contain" onerror="this.style.display='none'">
                         </div>
                     </div>
+                    ${tsHtml}
                     <div class="flex gap-2">
                         <button class="btn-card-live flex-1 ${isFinal ? 'bg-slate-800 hover:bg-slate-700 text-slate-200' : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'} font-bold text-xs py-2 rounded-xl transition">
                             ${isFinal ? 'Open Live' : 'Watch Live'}
