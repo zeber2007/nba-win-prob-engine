@@ -50,6 +50,27 @@ fast_bundle = FastModelBundle()
 _cache_lock = threading.Lock()
 _ttl_cache: dict[str, tuple[float, Any]] = {}
 CACHE_TTL_SEC = 900.0
+_nba_stats_down_until: float = 0.0
+
+NBA_TRICODE_TO_ID = {
+    "ATL": 1610612737, "BOS": 1610612738, "CLE": 1610612739, "NOP": 1610612740,
+    "CHI": 1610612741, "DAL": 1610612742, "DEN": 1610612743, "GSW": 1610612744,
+    "HOU": 1610612745, "LAC": 1610612746, "LAL": 1610612747, "MIA": 1610612748,
+    "MIL": 1610612749, "MIN": 1610612750, "BKN": 1610612751, "NYK": 1610612752,
+    "ORL": 1610612753, "IND": 1610612754, "PHI": 1610612755, "PHX": 1610612756,
+    "POR": 1610612757, "SAC": 1610612758, "SAS": 1610612759, "OKC": 1610612760,
+    "TOR": 1610612761, "UTA": 1610612762, "MEM": 1610612763, "WAS": 1610612764,
+    "DET": 1610612765, "CHA": 1610612766,
+}
+
+
+def _nba_stats_available() -> bool:
+    return time.time() >= _nba_stats_down_until
+
+
+def _mark_nba_stats_down(seconds: float = 600.0) -> None:
+    global _nba_stats_down_until
+    _nba_stats_down_until = time.time() + seconds
 
 # Shared game state protected by state_lock
 state_lock = threading.Lock()
@@ -131,16 +152,21 @@ def _build_game_context(
     season = get_nba_season(game_date)
     is_playoffs = 1 if str(game_id).startswith("004") else 0
 
-    if home_id == 0 or away_id == 0:
+    if home_id == 0:
+        home_id = NBA_TRICODE_TO_ID.get(home_name.upper(), 0)
+    if away_id == 0:
+        away_id = NBA_TRICODE_TO_ID.get(away_name.upper(), 0)
+
+    if (home_id == 0 or away_id == 0) and _nba_stats_available() and str(game_id).startswith("00"):
         try:
-            raw_dict = fetch_with_retry(playbyplayv3.PlayByPlayV3, game_id=game_id, as_dict=True)
+            raw_dict = fetch_with_retry(playbyplayv3.PlayByPlayV3, game_id=game_id, max_retries=1, timeout=5, as_dict=True)
             game_obj = raw_dict.get("game", {})
             home_name = game_obj.get("homeTeam", {}).get("teamTricode", home_name)
             away_name = game_obj.get("awayTeam", {}).get("teamTricode", away_name)
             home_id = int(game_obj.get("homeTeam", {}).get("teamId", 0))
             away_id = int(game_obj.get("awayTeam", {}).get("teamId", 0))
         except Exception:
-            pass
+            _mark_nba_stats_down()
 
     date_to_nullable = None
     if mode == "replay":
@@ -153,6 +179,8 @@ def _build_game_context(
     cache_suffix = f"{season}:{date_to_nullable or 'live'}"
 
     def _get_team_stats() -> pd.DataFrame:
+        if not _nba_stats_available():
+            return pd.DataFrame()
         try:
             kwargs: dict[str, Any] = {
                 "measure_type_detailed_defense": "Advanced",
@@ -163,12 +191,15 @@ def _build_game_context(
                 kwargs["date_to_nullable"] = date_to_nullable
             return _cached_call(
                 f"team_stats:{cache_suffix}",
-                lambda: fetch_with_retry(leaguedashteamstats.LeagueDashTeamStats, **kwargs),
+                lambda: fetch_with_retry(leaguedashteamstats.LeagueDashTeamStats, max_retries=1, timeout=6, **kwargs),
             )
         except Exception:
+            _mark_nba_stats_down()
             return pd.DataFrame()
 
     def _get_player_stats() -> pd.DataFrame:
+        if not _nba_stats_available():
+            return pd.DataFrame()
         try:
             p_kwargs: dict[str, Any] = {
                 "measure_type_detailed_defense": "Advanced",
@@ -179,12 +210,15 @@ def _build_game_context(
                 p_kwargs["date_to_nullable"] = date_to_nullable
             return _cached_call(
                 f"player_stats:{cache_suffix}",
-                lambda: fetch_with_retry(leaguedashplayerstats.LeagueDashPlayerStats, **p_kwargs),
+                lambda: fetch_with_retry(leaguedashplayerstats.LeagueDashPlayerStats, max_retries=1, timeout=6, **p_kwargs),
             )
         except Exception:
+            _mark_nba_stats_down()
             return pd.DataFrame()
 
     def _get_games_df() -> pd.DataFrame:
+        if not _nba_stats_available():
+            return pd.DataFrame()
         try:
             return _cached_call(
                 f"games_df:{season}",
@@ -192,9 +226,12 @@ def _build_game_context(
                     leaguegamefinder.LeagueGameFinder,
                     season_nullable=season,
                     league_id_nullable="00",
+                    max_retries=1,
+                    timeout=6,
                 ),
             )
         except Exception:
+            _mark_nba_stats_down()
             return pd.DataFrame()
 
     def _get_injuries() -> dict[str, list[dict[str, str]]]:
@@ -203,8 +240,10 @@ def _build_game_context(
         return _cached_call("espn_injuries", fetch_espn_injuries, ttl=300.0)
 
     def _get_box_score() -> pd.DataFrame:
+        if not _nba_stats_available() or not str(game_id).startswith("00"):
+            return pd.DataFrame()
         try:
-            return fetch_with_retry(boxscoretraditionalv3.BoxScoreTraditionalV3, game_id=game_id)
+            return fetch_with_retry(boxscoretraditionalv3.BoxScoreTraditionalV3, game_id=game_id, max_retries=1, timeout=5)
         except Exception:
             return pd.DataFrame()
 
@@ -419,9 +458,9 @@ def _run_game_worker(
 
     while not stop_event.is_set():
         try:
-            if mode == "live" and not ctx["pie_locked"]:
+            if mode == "live" and not ctx["pie_locked"] and _nba_stats_available() and str(game_id).startswith("00"):
                 try:
-                    box_df = fetch_with_retry(boxscoretraditionalv3.BoxScoreTraditionalV3, game_id=game_id)
+                    box_df = fetch_with_retry(boxscoretraditionalv3.BoxScoreTraditionalV3, game_id=game_id, max_retries=1, timeout=4)
                     h_box_pie = calc_minute_weighted_pie(box_df, ctx["home_id"], ctx["player_stats_df"])
                     a_box_pie = calc_minute_weighted_pie(box_df, ctx["away_id"], ctx["player_stats_df"])
                     if h_box_pie > 0 and a_box_pie > 0:
@@ -431,9 +470,15 @@ def _run_game_worker(
                 except Exception:
                     pass
 
-            pbp_df = fetch_with_retry(playbyplayv3.PlayByPlayV3, game_id=game_id)
+            pbp_df = pd.DataFrame()
+            if _nba_stats_available() and str(game_id).startswith("00"):
+                try:
+                    pbp_df = fetch_with_retry(playbyplayv3.PlayByPlayV3, game_id=game_id, max_retries=1, timeout=5)
+                except Exception:
+                    _mark_nba_stats_down()
+
             espn_final = False
-            if (pbp_df is None or pbp_df.empty) and mode == "live":
+            if pbp_df is None or pbp_df.empty:
                 pbp_df, espn_final = _fetch_espn_live_pbp(ctx["game_date"], ctx["home_name"], ctx["away_name"])
 
             if pbp_df is None or pbp_df.empty:
@@ -656,8 +701,8 @@ def _fetch_espn_scoreboard(target_date: str) -> list[dict[str, Any]]:
             "matchup": f"{away_abbr} @ {home_abbr}",
             "home_name": home_abbr,
             "away_name": away_abbr,
-            "home_id": 0,
-            "away_id": 0,
+            "home_id": NBA_TRICODE_TO_ID.get(home_abbr, 0),
+            "away_id": NBA_TRICODE_TO_ID.get(away_abbr, 0),
             "status_text": str(st.get("shortDetail", "")),
             "game_status": g_status,
         })
@@ -667,10 +712,15 @@ def _fetch_espn_scoreboard(target_date: str) -> list[dict[str, Any]]:
 @app.route("/api/games")
 def api_games() -> Any:
     target_date = request.args.get("date") or get_nba_today_str()
+    if not _nba_stats_available():
+        try:
+            return jsonify({"date": target_date, "games": _fetch_espn_scoreboard(target_date), "source": "espn"})
+        except Exception as exc:
+            return jsonify({"date": target_date, "games": [], "error": str(exc)}), 200
     try:
         data = _cached_call(
             f"scoreboard:{target_date}",
-            lambda: fetch_with_retry(scoreboardv3.ScoreboardV3, game_date=target_date, max_retries=2, timeout=10, as_dict=True),
+            lambda: fetch_with_retry(scoreboardv3.ScoreboardV3, game_date=target_date, max_retries=1, timeout=5, as_dict=True),
             ttl=45.0,
         )
         games_list = data.get("scoreboard", {}).get("games", [])
@@ -690,6 +740,7 @@ def api_games() -> Any:
             })
         return jsonify({"date": target_date, "games": games})
     except Exception as exc:
+        _mark_nba_stats_down()
         try:
             espn_games = _fetch_espn_scoreboard(target_date)
             return jsonify({"date": target_date, "games": espn_games, "source": "espn"})
