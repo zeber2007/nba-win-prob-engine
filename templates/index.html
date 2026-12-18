@@ -509,13 +509,11 @@
                 document.getElementById(`ts-${prefix}-name`).innerText = ldr.name;
                 const posJersey = [ldr.team, ldr.position, ldr.jersey ? `#${ldr.jersey}` : ''].filter(Boolean).join(' · ');
                 document.getElementById(`ts-${prefix}-meta`).innerText = posJersey;
-                document.getElementById(`ts-${prefix}-proj`).innerText = `${ldr.proj_pts ?? ldr.stat_value ?? '--'} PTS`;
-                const extra = [
-                    ldr.stat_value ? `${ldr.stat_value} ${ldr.stat_label || 'PPG'}` : '',
-                    ldr.team_reb_leader ? `Team REB Ldr: ${ldr.team_reb_leader}` : '',
-                    ldr.team_ast_leader ? `AST Ldr: ${ldr.team_ast_leader}` : '',
-                ].filter(Boolean).join(' · ');
-                document.getElementById(`ts-${prefix}-season`).innerText = extra;
+                document.getElementById(`ts-${prefix}-proj`).innerText = ldr.statline_str || `${ldr.proj_pts ?? ldr.stat_value ?? '--'} PTS`;
+                const seasonLine = ldr.season_ppg
+                    ? `Avg: ${ldr.season_ppg} / ${ldr.season_apg} / ${ldr.season_rpg}${ldr.fg_pct ? ` · ${ldr.fg_pct}% FG` : ''}`
+                    : (ldr.stat_value ? `${ldr.stat_value} ${ldr.stat_label || 'PPG'}` : '');
+                document.getElementById(`ts-${prefix}-season`).innerText = seasonLine;
             }
             fillTopScorer('away', ts.away);
             fillTopScorer('home', ts.home);

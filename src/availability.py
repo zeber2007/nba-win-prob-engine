@@ -100,6 +100,7 @@ def fetch_espn_matchup_leaders(game_date: str, timeout: int = 8) -> dict[tuple[s
                         if isinstance(headshot, dict):
                             headshot = headshot.get("href", "")
                         pts_leader = {
+                            "athlete_id": str(ath.get("id", "")),
                             "name": ath.get("displayName") or ath.get("fullName") or "TBD",
                             "short_name": ath.get("shortName") or ath.get("displayName") or "TBD",
                             "headshot": headshot,
@@ -140,6 +141,85 @@ def fetch_espn_matchup_leaders(game_date: str, timeout: int = 8) -> dict[tuple[s
         return {}
 
     return leaders_by_matchup
+
+
+def fetch_espn_athlete_season_stats(athlete_id: str, timeout: int = 6) -> dict[str, float]:
+    """Fetch regular-season PPG, RPG, APG, MPG, FG%, 3P% for an athlete from ESPN."""
+    if not athlete_id:
+        return {}
+    try:
+        url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/overview"
+        resp = requests.get(url, timeout=timeout)
+        resp.raise_for_status()
+        st = resp.json().get("statistics", {})
+        names = st.get("names", [])
+        splits = st.get("splits", [])
+        reg = next((s for s in splits if "regular" in str(s.get("displayName", "")).lower()), splits[0] if splits else None)
+        if not reg or not names:
+            return {}
+        vals = reg.get("stats", [])
+        mapped = dict(zip(names, vals))
+
+        def _f(k: str) -> float:
+            try:
+                return float(mapped.get(k, 0.0) or 0.0)
+            except Exception:
+                return 0.0
+
+        return {
+            "ppg": round(_f("avgPoints"), 1),
+            "rpg": round(_f("avgRebounds"), 1),
+            "apg": round(_f("avgAssists"), 1),
+            "spg": round(_f("avgSteals"), 1),
+            "bpg": round(_f("avgBlocks"), 1),
+            "mpg": round(_f("avgMinutes"), 1),
+            "fg_pct": round(_f("fieldGoalPct"), 1),
+            "tp_pct": round(_f("threePointPct"), 1),
+        }
+    except Exception:
+        return {}
+
+
+def project_player_statline(
+    leader: dict[str, Any],
+    season_stats: dict[str, float],
+    proj_team_score: float,
+    opp_def_rating: float,
+    team_pace: float,
+    opp_pace: float,
+    is_b2b: bool = False,
+) -> dict[str, Any]:
+    """Project tonight's PTS / REB / AST statline from season averages and matchup context."""
+    if not leader:
+        return {}
+
+    out = dict(leader)
+    ppg = season_stats.get("ppg") or float(leader.get("stat_value", 0.0) or 0.0)
+    rpg = season_stats.get("rpg", 0.0)
+    apg = season_stats.get("apg", 0.0)
+
+    pace_mult = ((float(team_pace or 99.0) + float(opp_pace or 99.0)) / 2.0) / 99.0
+    score_mult = float(proj_team_score or 113.0) / 113.0
+    def_mult = 113.0 / max(95.0, float(opp_def_rating or 113.0))
+    pts_mult = (0.55 * score_mult + 0.45 * def_mult) * (0.96 if is_b2b else 1.0)
+    other_mult = pace_mult * (0.97 if is_b2b else 1.0)
+
+    proj_pts = int(round(max(0.0, ppg * pts_mult)))
+    proj_reb = int(round(max(0.0, rpg * other_mult)))
+    proj_ast = int(round(max(0.0, apg * other_mult)))
+
+    out.update({
+        "proj_pts": proj_pts,
+        "proj_reb": proj_reb,
+        "proj_ast": proj_ast,
+        "season_ppg": ppg,
+        "season_rpg": rpg,
+        "season_apg": apg,
+        "fg_pct": season_stats.get("fg_pct", 0.0),
+        "mpg": season_stats.get("mpg", 0.0),
+        "statline_str": f"{proj_pts} PTS · {proj_ast} AST · {proj_reb} REB",
+    })
+    return out
 
 
 def _status_weight(status: str) -> float:

@@ -24,9 +24,11 @@ from nba_api.stats.endpoints import (
 
 from src.availability import (
     ESPN_TO_NBA_TRICODE,
+    fetch_espn_athlete_season_stats,
     fetch_espn_injuries,
     fetch_espn_matchup_leaders,
     get_team_availability_report,
+    project_player_statline,
 )
 from src.model import FastModelBundle
 from src.nba_utils import (
@@ -331,12 +333,38 @@ def _build_game_context(
     )
 
     match_leaders = leaders_map.get((away_name.upper(), home_name.upper()), {})
-    away_ldr = dict(match_leaders.get("away") or {})
-    home_ldr = dict(match_leaders.get("home") or {})
-    if away_ldr.get("stat_value"):
-        away_ldr["proj_pts"] = round(away_ldr["stat_value"] * (forecast["proj_away_score"] / 113.0), 1)
-    if home_ldr.get("stat_value"):
-        home_ldr["proj_pts"] = round(home_ldr["stat_value"] * (forecast["proj_home_score"] / 113.0), 1)
+    raw_away_ldr = dict(match_leaders.get("away") or {})
+    raw_home_ldr = dict(match_leaders.get("home") or {})
+
+    def _get_athlete_stats(aid: str) -> dict[str, float]:
+        if not aid:
+            return {}
+        return _cached_call(f"espn_ath:{aid}", lambda: fetch_espn_athlete_season_stats(aid), ttl=3600.0)
+
+    with ThreadPoolExecutor(max_workers=2) as ath_pool:
+        f_a_st = ath_pool.submit(_get_athlete_stats, raw_away_ldr.get("athlete_id", ""))
+        f_h_st = ath_pool.submit(_get_athlete_stats, raw_home_ldr.get("athlete_id", ""))
+        away_season_st = f_a_st.result()
+        home_season_st = f_h_st.result()
+
+    away_ldr = project_player_statline(
+        raw_away_ldr,
+        away_season_st,
+        proj_team_score=forecast["proj_away_score"],
+        opp_def_rating=hm["def"],
+        team_pace=am["pace"],
+        opp_pace=hm["pace"],
+        is_b2b=bool(af["is_b2b"]),
+    )
+    home_ldr = project_player_statline(
+        raw_home_ldr,
+        home_season_st,
+        proj_team_score=forecast["proj_home_score"],
+        opp_def_rating=am["def"],
+        team_pace=hm["pace"],
+        opp_pace=am["pace"],
+        is_b2b=bool(hf["is_b2b"]),
+    )
     top_overall = max(
         [x for x in (away_ldr, home_ldr) if x],
         key=lambda x: x.get("proj_pts", x.get("stat_value", 0.0)),
